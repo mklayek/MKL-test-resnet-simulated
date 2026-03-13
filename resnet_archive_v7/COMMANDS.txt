@@ -1,0 +1,224 @@
+================================================================================
+ResNet50 Split-DL — COMMANDS REFERENCE
+================================================================================
+
+Paths used in examples (use NAS; do not write to GPU local disk):
+  DATA_ROOT=/nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL
+  OUTPUT_DIR=/nas/mklgpr/target_extract/checkpoints
+
+Environment: Activate the project conda environment before running (e.g. conda activate gpr_resnet).
+If you use a different env name, activate that instead. Required for correct Python and dependencies.
+
+See updated_workflow.md for pipeline details and WORKFLOW_PROCESSES.txt for data layout.
+CUDA_VISIBLE_DEVICES=0,1,2 python train.py --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints --k_folds 2 --folder_from 1 --folder_to 2
+--------------------------------------------------------------------------------
+1. TRAINING — Split model (target + background)
+--------------------------------------------------------------------------------
+Default: 2-fold. Experiment dir: output_dir/exp_<id>/fold_0/, fold_1/, ...
+
+# Basic run (2-fold, default GPU; uses clutter_*raw + background/ if present; default image_size 128x128)
+python train.py --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints
+
+# Quick run (10 epochs, 1 fold, for fast sanity check)
+python train.py --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints --quick_run
+
+# Smaller input (64x64 or 128x128; default 128) for faster training
+python train.py --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints --image_size 128 128
+
+# Choose one GPU (0–4)
+python train.py --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints --gpu 0
+python train.py --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints --gpu 2
+
+# Choose 3 GPUs (set CUDA_VISIBLE_DEVICES; do not pass --gpu)
+CUDA_VISIBLE_DEVICES=0,1,2 python train.py --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints
+
+# 3 GPUs + default 2-fold (explicit)
+CUDA_VISIBLE_DEVICES=0,1,2 python train.py --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints --k_folds 2
+
+# 3 GPUs + 2-fold + preprocessing (log, robust, TVG)
+CUDA_VISIBLE_DEVICES=0,1,2 python train.py --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints --k_folds 2 --log --robust --tvg
+
+# 3 GPUs + 2-fold + more epochs, cosine LR, early stopping
+CUDA_VISIBLE_DEVICES=0,1,2 python train.py --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints --k_folds 2 --epochs 300 --cosine_scheduler --early_stop_patience 20
+
+# 3 GPUs + 2-fold + batch size and workers
+CUDA_VISIBLE_DEVICES=0,1,2 python train.py --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints --k_folds 2 --batch_size 16 --num_workers 8
+
+# 2-fold (explicit; same as default)
+python train.py --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints --k_folds 2
+
+# Use only a subset of clutter folders (e.g. clutter_0001raw..clutter_0050raw) with default 2-fold
+python train.py --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints --k_folds 2 --folder_from 1 --folder_to 50
+
+# Use only first 10 folders (clutter_0001raw..clutter_0010raw) on GPU 0
+python train.py --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints --k_folds 2 --folder_from 1 --folder_to 10 --gpu 0
+
+# Use a single folder only (e.g. clutter_0002raw -> 2..2)
+python train.py --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints --k_folds 2 --folder_from 2 --folder_to 2
+
+# 5-fold (all folds)
+python train.py --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints --k_folds 5 --fold -1
+
+# Single fold (e.g. fold 0 or fold 2)
+python train.py --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints --k_folds 5 --fold 0
+python train.py --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints --k_folds 5 --fold 2
+
+# Config file + CLI overrides
+python train.py --config run_config.json --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints --epochs 300
+
+# Preprocessing (log, robust norm, TVG)
+python train.py --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints --log --robust --tvg
+
+# More epochs, cosine LR, early stopping
+python train.py --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints --epochs 300 --cosine_scheduler --early_stop_patience 20
+
+# Split loss weights, batch size, resume save interval
+python train.py --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints --weight_target_loss 1.0 --weight_background_loss 0.5 --batch_size 16 --resume_save_every 10 --resume_save_named_every 50 --pred_viz_every 10
+
+# Skip post-epoch I/O to avoid hangs on slow/NFS output_dir: no pred viz, no loss plot, no CSV
+python train.py --data_root /data1/mkl --output_dir /data1/mklresnetchecks --image_size 128 128 --folder_from 1 --folder_to 5 --epochs 200 --batch_size 64 --max_ram_gb 60 --num_workers 4 --pred_viz_every 50 --no_pred_viz --plot_loss_every 0 --no_metrics_csv --allow_local_output
+# (Ctrl+C stops after current epoch and saves resume checkpoint.)
+
+# CPU only
+python train.py --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints --no_cuda
+
+
+--------------------------------------------------------------------------------
+2. RESUME FROM CHECKPOINT
+--------------------------------------------------------------------------------
+
+# Resume 5-fold run (e.g. fold 2)
+python train.py --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints --k_folds 5 --resume /nas/mklgpr/target_extract/checkpoints/exp_20250101_123456_abc/fold_2/checkpoint_resume.pt
+
+# Resume 2-fold run (e.g. fold 1)
+python train.py --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints --k_folds 2 --resume /nas/mklgpr/target_extract/checkpoints/exp_20250101_123456_abc/fold_1/checkpoint_resume.pt
+
+# Resume with 3 GPUs (2-fold)
+CUDA_VISIBLE_DEVICES=0,1,2 python train.py --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints --k_folds 2 --resume /nas/mklgpr/target_extract/checkpoints/exp_20250101_123456_abc/fold_0/checkpoint_resume.pt
+
+
+--------------------------------------------------------------------------------
+3. INFERENCE — Split model → target + background outputs
+--------------------------------------------------------------------------------
+Writes output_dir/target/, output_dir/background/ (and optionally compare/).
+
+# Basic (target + background .npy only)
+python inference.py --checkpoint /nas/mklgpr/target_extract/checkpoints/exp_<id>/fold_0/checkpoint_best.pt --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints/inference_out
+
+# With comparison plots (raw | target | background | label)
+python inference.py --checkpoint /nas/mklgpr/target_extract/checkpoints/exp_<id>/fold_0/checkpoint_best.pt --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints/inference_out --save_plots
+
+# Limit samples, choose GPU
+python inference.py --checkpoint /nas/mklgpr/target_extract/checkpoints/.../checkpoint_best.pt --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints/inference_out --num_samples 50 --gpu 1
+
+# Match training preprocessing
+python inference.py --checkpoint /nas/mklgpr/target_extract/checkpoints/.../checkpoint_best.pt --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints/inference_out --log --tvg --robust
+
+
+--------------------------------------------------------------------------------
+4. EVALUATION — Legacy VAE or single-head checkpoints
+--------------------------------------------------------------------------------
+For pre-split checkpoints (e.g. from archive or old runs): Raw | Predicted | Label + Dice/SSIM.
+
+# Evaluate best checkpoint
+python evaluate.py --checkpoint checkpoint_best.pt --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir compare
+
+# Evaluate a specific fold's best checkpoint, more samples, TVG
+python evaluate.py --checkpoint /nas/mklgpr/target_extract/checkpoints/fold_0/checkpoint_best.pt --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir compare_fold0 --num_samples 50 --tvg
+
+
+--------------------------------------------------------------------------------
+5. ARCHIVE — Pre-split _v1 (single-head VAE)
+--------------------------------------------------------------------------------
+From project root (resnet/):
+
+python -m resnet_archive_v1.train_v1 --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints/archive_v1
+python -m resnet_archive_v1.evaluate_v1 --checkpoint /nas/mklgpr/target_extract/checkpoints/archive_v1/fold_0/checkpoint_best.pt --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir compare_v1
+
+Or from inside the archive:
+
+cd resnet/resnet_archive_v1
+python train_v1.py --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints/archive_v1
+
+
+--------------------------------------------------------------------------------
+6. OUTPUT LAYOUT (split-DL training)
+--------------------------------------------------------------------------------
+
+  output_dir/
+    exp_<timestamp>_<hash>/
+      run_config.json
+      fold_0/
+        checkpoint_best.pt
+        checkpoint_last.pt
+        checkpoint_resume.pt
+        training_log.txt
+        metrics_epoch.csv
+        loss_curves.png
+        pred_viz/
+          pred_epoch0001_sample0.png
+          ...
+        logs/          (TensorBoard)
+      fold_1/
+        ...
+
+  Inference (output_dir/inference_out/):
+    target/
+      sample_00000.npy
+      ...
+    background/
+      sample_00000.npy
+      ...
+    compare/           (if --save_plots)
+      sample_00000.png
+      ...
+
+
+--------------------------------------------------------------------------------
+7. DATA AND OUTPUT LOCATION (NAS vs LOCAL DISK)
+--------------------------------------------------------------------------------
+Use when data and/or checkpoints are on NAS only, or on local disk (e.g. /data1).
+
+--- Everything on NAS ---
+Data and checkpoints on NAS. No extra flags.
+
+# 5-fold, folders 1-5, 150 epochs, 128x128, preload
+python train.py --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints --image_size 128 128 --k_folds 5 --folder_from 1 --folder_to 5 --epochs 150 --max_ram_gb 60 --preload_ram
+
+# Quick run (10 epochs, 1 fold) on NAS
+python train.py --data_root /nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL --output_dir /nas/mklgpr/target_extract/checkpoints --quick_run --image_size 128 128 --folder_from 1 --folder_to 10
+
+--- Data on local disk (/data1), output on NAS ---
+Faster reads; checkpoints still on NAS (output_dir can be NAS path; non-NAS output_dir is redirected to NAS).
+
+python train.py --data_root /data1/mkl --output_dir /nas/mklgpr/target_extract/checkpoints --image_size 128 128 --k_folds 5 --folder_from 1 --folder_to 5 --epochs 150 --preload_ram
+
+--- Data and output on local disk (/data1) ---
+Requires --allow_local_output so checkpoints go to /data1. Prepare /data1/mkl with clutter_0001raw..clutter_0005raw and background/.
+
+# 5-fold, folders 1-5, 150 epochs, checkpoints on /data1
+python train.py --data_root /data1/mkl --output_dir /data1/mklresnetchecks --image_size 128 128 --k_folds 5 --folder_from 1 --folder_to 5 --epochs 150 --preload_ram --allow_local_output
+
+# Same, faster: batch_size 64 (fewer steps/epoch), pred_viz_every 50 (fewer plot saves)
+python train.py --data_root /data1/mkl --output_dir /data1/mklresnetchecks --image_size 128 128 --k_folds 5 --folder_from 1 --folder_to 5 --epochs 150 --preload_ram --allow_local_output --batch_size 64 --pred_viz_every 50
+
+Details:
+  - Preload (--preload_ram): load train/val into CPU RAM once; epochs run from RAM (no GPU storage for cache).
+  - Allow local output (--allow_local_output): without it, non-NAS output_dir is redirected to /nas/mklgpr/target_extract/<basename>.
+
+
+--------------------------------------------------------------------------------
+8. ENVIRONMENT VARIABLES
+--------------------------------------------------------------------------------
+  GPR_DATA_ROOT  — default --data_root
+  GPR_OUTPUT_DIR — default --output_dir
+
+Example:
+
+  export GPR_DATA_ROOT=/nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL
+  export GPR_OUTPUT_DIR=/nas/mklgpr/target_extract/checkpoints
+  python train.py
+
+================================================================================
+End of commands
+================================================================================

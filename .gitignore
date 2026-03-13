@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+logs/
+nohup.out
+*.log
+resentlog.txt
+resentlog1.txt

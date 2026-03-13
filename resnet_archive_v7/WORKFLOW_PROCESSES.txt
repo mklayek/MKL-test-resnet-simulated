@@ -1,0 +1,87 @@
+================================================================================
+GPR ResNet50-VAE TARGET EXTRACTION — MAIN PROCESSES & TECHNICAL BRIEFS
+================================================================================
+
+1. DATA SOURCE & FILE FORMAT
+--------------------------------------------------------------------------------
+• Inputs are NOT image files; they are gprMax simulation outputs in HDF5 format.
+• File extension: .out (e.g. RAW_1500MHz_6_0001.out, label_1500MHz_6_0001.out).
+• Each file stores time-series electric field: read via f['rxs']['rx1']['Ez'][:].
+• Resulting B-scan: 2D array (time_steps × num_receivers), float32.
+• Raw = cluttered B-scan (target + clutter, noise); Label = clean target-only B-scan.
+
+
+2. DATA DISCOVERY & PAIRING
+--------------------------------------------------------------------------------
+• Scan directories: clutter_01raw, clutter_02raw, ... clutter_05raw under DATA_ROOT.
+• For each raw file (RAW_<id>.out), look for matching label in <folder>/labeled/label_<id>.out.
+• Pairing is by identical base ID; only pairs where both files exist are used.
+• Output: list of (raw_path, label_path) for training and validation.
+
+
+3. TRAIN / VALIDATION SPLIT (BY FOLDER OR K-FOLD)
+--------------------------------------------------------------------------------
+• Split is BY FOLDER to avoid data leakage (same scenario not in both train and val).
+• Option A: val_ratio (e.g. 0.2) — last 20% of clutter_XXraw folders become validation.
+• Option B: val_folders — explicitly list folders (e.g. clutter_04raw, clutter_05raw) for validation.
+• Option C: K-fold by group (folders) with --k_folds {5,10} — each clutter_XXraw folder is a group that appears in train or val only for a given fold.
+• For K-fold: pairs are regrouped by folder; for fold i, some folders are assigned to validation, the rest to training. Outputs go under output_dir/fold_i/.
+• In all modes, all pairs in chosen folders go to train or val; no per-file random split.
+
+
+4. PREPROCESSING (PER B-SCAN)
+--------------------------------------------------------------------------------
+• Default (active) preprocessing: resize only for raw; resize + [0,1] scaling for labels (min–max then clip) so targets match sigmoid output.
+• Optional time-varying gain (TVG): linear or sqrt ramp along time axis to boost later samples; enabled via --tvg.
+• Optional log amplitude: sign(x) * log(1 + |x|) — compresses dynamic range of GPR traces; enabled via --log.
+• Optional robust normalization: subtract median, divide by IQR (25th–75th percentile); per image, robust to outliers; enabled via --robust.
+• Resize: bilinear interpolation to fixed size (default 256×256) for fixed model input.
+
+
+5. MODEL ARCHITECTURE
+--------------------------------------------------------------------------------
+• Encoder: ResNet50 (torchvision), first conv replaced for 1-channel input; no classification head.
+  - Outputs: bottleneck feature map (e.g. 2048 ch @ 8×8 for 256×256 input) plus skip maps at 64×64, 32×32, 16×16, 8×8.
+• VAE bottleneck: flatten encoder output → two FC layers → mu and log_var (latent_dim, e.g. 512).
+  - Reparameterization: z = mu + sigma * epsilon, epsilon ~ N(0,1); log_var clamped to [-20, 20] for numerical stability.
+• Decoder: UNet-style; project z back to spatial, then transposed convolutions with skip connections from encoder.
+  - Upsampling path: 8→16→32→64→128→256; final 1×1 conv then sigmoid → output in [0, 1].
+
+
+6. LOSS
+--------------------------------------------------------------------------------
+• Dice loss (structural preservation): soft Dice on predicted vs target B-scan; 2*intersection/(pred_sum+target_sum), epsilon for stability; loss = 1 - dice.
+• KLD: KL(N(mu, sigma^2) || N(0,1)); log_var clamped in loss for stability.
+• Total loss: L = Dice_loss + beta * KLD (beta default 0.001).
+
+
+7. TRAINING LOOP, LOGGING & HISTOGRAMS
+--------------------------------------------------------------------------------
+• Optimizer: Adam, lr default 1e-4.
+• Mixed precision: torch.amp autocast("cuda") and GradScaler("cuda") when GPU available.
+• Each epoch: forward (pred, mu, log_var) → total loss → backward → optimizer step; then validation forward (no grad) for val_loss and val_dice.
+• Optional: cosine annealing LR scheduler; early stopping when validation Dice does not improve for N epochs.
+• Checkpoints: checkpoint_best.pt (best validation Dice), checkpoint_last.pt (every save_every epochs and at end); TensorBoard logs under output_dir/logs/ (or output_dir/fold_i/logs/ for K-fold).
+• Train/val histograms: per-epoch prediction and label histograms saved as PNGs under output_dir/histograms/ (or per-fold subdirectory) and logged to TensorBoard when available.
+• Training log: human-readable training_log.txt (epochs, metrics, messages) automatically written under each run directory (base or per-fold).
+• GPU: device = cuda if available; multi-GPU via DataParallel; number of GPUs and names printed at start.
+
+
+8. EVALUATION
+--------------------------------------------------------------------------------
+• Load checkpoint_best.pt (or last), run model in eval mode on validation (or subset).
+• For each sample: side-by-side plot Raw | Predicted | Label; compute per-sample Dice and SSIM (skimage structural_similarity or correlation fallback).
+• Output: PNGs (e.g. compare_001.png, ...) in compare/ (or --output_dir); mean Dice and mean SSIM printed.
+
+
+9. MODULES & FILES
+--------------------------------------------------------------------------------
+• dataset.py: pair discovery, HDF5 read (Ez rx1), preprocessing pipeline, GPRBscanDataset, train/val split by folder, K-fold splitting by folder groups.
+• model.py: ResNet50Encoder, VAEBottleneck (with log_var clamp), UNetDecoder, GPRResNetVAE.
+• loss.py: soft_dice_loss, kld_loss, GPRVAELoss (Dice + beta*KLD).
+• train.py: argparse, DataLoader, training/validation loop, AMP, checkpointing, TensorBoard, K-fold driver, histogram saving, training_log.txt writer, GPU count print.
+• evaluate.py: load checkpoint, run on val set, save comparison images, report Dice and SSIM.
+
+================================================================================
+End of workflow processes
+================================================================================

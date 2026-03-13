@@ -1,0 +1,47 @@
+# Data layout and training modes
+
+## Folder structure (your setup)
+
+- **`/data_root/background/`** — Direct arrivals only (no target, no clutter). Used as background-only samples.
+- **`/data_root/clutter_XXXraw/raw/`** — Raw B-scans = target + clutter + noise (real GPR data).
+- **`/data_root/clutter_XXXraw/labeled/`** — **Target only**: hyperbola from air cavity (no direct wave, no clutter).
+- **`/data_root/clutter_XXXraw/clutter/`** — **Clutter only**: no cavity hyperbola.
+
+Objective: from real GPR data (clutter + target + noise), extract **hyperbola (target)** and **background (clutter)**.
+
+---
+
+## Training mode: hyperbola + clutter (default)
+
+With **`use_hyperbola_only_label=True`** (default):
+
+1. **Triplets** are used: for each raw file, a matching **label** (hyperbola only) and **clutter** file are looked up. Clutter filenames tried: `<base_id>.out`, `clutter_<base_id>.out`, `label_<base_id>.out` under `clutter_XXXraw/clutter/`.
+2. **Target branch** is trained with **label** (hyperbola only) as target (Dice loss). No subtraction; your labeled folder already contains only the target.
+3. **Background branch** is trained to match **clutter** when present (L1 loss). When no clutter file exists, it learns the residual `raw - target_out`.
+4. **Background-only** samples from `background/`: label = zeros, background target = raw (direct wave).
+
+So after training:
+
+- **Target output** = hyperbola (cavity).
+- **Background output** = clutter (or direct wave on background-only samples).
+
+To use the full label (e.g. direct wave + hyperbola) as target and residual for background, pass **`--no_hyperbola_only_label`**.
+
+---
+
+## Training mode: full label (legacy)
+
+With **`--no_hyperbola_only_label`**:
+
+- **Target** = full label (e.g. direct wave + hyperbola).
+- **Background** = residual `raw - target_out`.
+- No clutter folder is used; pairs (raw, label) only.
+
+---
+
+## Summary
+
+| Mode                    | Target branch learns | Background branch learns      |
+|-------------------------|----------------------|-------------------------------|
+| Default (hyperbola+clutter) | Hyperbola only (from labeled/) | Clutter (from clutter/) when present, else residual |
+| `--no_hyperbola_only_label` | Full label            | Residual (raw - target)       |

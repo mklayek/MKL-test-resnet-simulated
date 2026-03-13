@@ -1,0 +1,252 @@
+"""
+Unified configuration and experiment versioning for ResNet split-DL training.
+- Config dataclass with all experiment parameters.
+- Load from YAML/JSON, override from CLI.
+- Experiment ID and output path resolution (no GPU disk).
+- Centralized device selection (GPU 0-4).
+"""
+
+import json
+import os
+import re
+import sys
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from typing import Any
+
+# Default NAS root; do not write to GPU node local disk (e.g. /tmp on GPU nodes).
+NAS_ROOT = "/nas/mklgpr/target_extract"
+# Paths that are forbidden for checkpoints/logs (GPU local storage).
+FORBIDDEN_OUTPUT_PREFIXES = ("/tmp", "/dev/shm", "/run/user")
+
+
+@dataclass
+class TrainConfig:
+    """All experiment parameters. CLI overrides config file values."""
+
+    # Data
+    data_root: str = os.environ.get("GPR_DATA_ROOT", "/nas/mklgpr/SIMULATEDGPRDATA/InputDataNewMKL")
+    output_dir: str = os.environ.get("GPR_OUTPUT_DIR", "/nas/mklgpr/target_extract/checkpoints")
+
+    # Training
+    batch_size: int = 8
+    epochs: int = 200
+    lr: float = 1e-4
+    k_folds: int = 2
+    seed: int = 42
+    num_workers: int = 2  # Lower default to reduce RAM (was 4)
+    max_ram_gb: float = 60.0  # Stop run if system RAM used exceeds this (avoids server freeze)
+
+    # Model (smaller than 256 for faster training; must be multiple of 32, e.g. 64, 96, 128, 160, 192, 224, 256)
+    image_size: tuple[int, int] = (128, 128)
+    latent_dim: int = 512
+    beta: float = 0.001
+    no_pretrained: bool = False
+
+    # Split architecture (target vs background)
+    weight_target_loss: float = 1.0
+    weight_background_loss: float = 0.5
+    weight_kld: float = 0.001
+
+    # Preprocessing
+    apply_log: bool = False
+    apply_robust_norm: bool = False
+    apply_tvg: bool = False
+    contrast_enhance: str = "none"  # "none" | "percentile" | "clahe"
+    contrast_percentiles: tuple[float, float] = (2.0, 98.0)
+
+    # Schedule and early stopping
+    cosine_scheduler: bool = False
+    early_stop_patience: int = 15
+
+    # Checkpoints
+    save_every: int = 1
+    resume_save_every: int = 5
+    resume: str | None = None
+    pred_viz_every: int = 20
+
+    # Device
+    gpu: int | None = None  # 0, 1, 2, 3, or 4; None = use default (all visible)
+    no_cuda: bool = False
+
+    # Legacy / compatibility (val_ratio and val_folders used only when k_folds not used in some code paths)
+    val_ratio: float = 0.2
+    val_folders: list[str] | None = None
+    # Optional folder range selection (by numeric index in folder name, e.g. clutter_0001raw..clutter_0100raw)
+    folder_from: int | None = None
+    folder_to: int | None = None
+    # Quick run and sample caps (for lightweight sanity checks)
+    quick_run: bool = False
+    max_train_samples: int | None = None
+    max_val_samples: int | None = None
+    preload_ram: bool = False  # load full train/val into RAM once (avoids slow NAS reads each batch)
+    allow_local_output: bool = False  # if True, allow output_dir outside /nas (e.g. /data1)
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["image_size"] = list(self.image_size)
+        return d
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "TrainConfig":
+        d = d.copy()
+        if "image_size" in d and isinstance(d["image_size"], list):
+            d["image_size"] = tuple(d["image_size"])
+        if "contrast_percentiles" in d and isinstance(d["contrast_percentiles"], list):
+            d["contrast_percentiles"] = tuple(d["contrast_percentiles"])
+        return cls(**{k: v for k, v in d.items() if k in cls.__dataclass_fields__})
+
+
+def get_experiment_id() -> str:
+    """Unique run id: timestamp + short hash of time and pid."""
+    t = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+    try:
+        import hashlib
+        h = hashlib.sha256(f"{t}_{os.getpid()}".encode()).hexdigest()[:8]
+    except Exception:
+        h = "0"
+    return f"exp_{t}_{h}"
+
+
+def resolve_output_dir(output_dir: str, allow_non_nas: bool = False) -> str:
+    """
+    Resolve output directory. Do not use GPU local disk.
+    If output_dir is not under /nas, redirect to NAS_ROOT unless allow_non_nas.
+    """
+    output_dir = os.path.abspath(output_dir)
+    if output_dir.startswith("/nas"):
+        return output_dir
+    for prefix in FORBIDDEN_OUTPUT_PREFIXES:
+        if output_dir.startswith(prefix):
+            if not allow_non_nas:
+                output_dir = os.path.join(
+                    NAS_ROOT,
+                    os.path.basename(output_dir.rstrip("/")) or "checkpoints",
+                )
+            break
+    if not output_dir.startswith("/nas") and not allow_non_nas:
+        output_dir = os.path.join(
+            NAS_ROOT,
+            os.path.basename(output_dir.rstrip("/")) or "checkpoints",
+        )
+    return output_dir
+
+
+def ensure_experiment_dir(base_output_dir: str) -> tuple[str, str]:
+    """
+    Create output_dir/exp_<id>/ and return (experiment_dir, experiment_id).
+    base_output_dir should already be resolved (e.g. via resolve_output_dir).
+    """
+    exp_id = get_experiment_id()
+    exp_dir = os.path.join(base_output_dir, exp_id)
+    os.makedirs(exp_dir, exist_ok=True)
+    return exp_dir, exp_id
+
+
+def set_gpu_and_get_device(cfg: TrainConfig):
+    """
+    Set CUDA_VISIBLE_DEVICES if cfg.gpu is set (0-4), then return torch device.
+    Call this at process start before any torch/cuda imports if you need to restrict GPU.
+    """
+    if cfg.gpu is not None and not cfg.no_cuda:
+        os.environ["CUDA_VISIBLE_DEVICES"] = str(cfg.gpu)
+    import torch
+    if cfg.no_cuda or not torch.cuda.is_available():
+        return torch.device("cpu")
+    return torch.device("cuda", 0)
+
+
+def get_device(cfg: TrainConfig):
+    """Get torch device from config. Call after set_gpu_and_get_device or when GPU already set."""
+    import torch
+    if cfg.no_cuda or not torch.cuda.is_available():
+        return torch.device("cpu")
+    return torch.device("cuda", 0)
+
+
+def load_config(path: str) -> TrainConfig:
+    """Load config from JSON or YAML file."""
+    path = os.path.abspath(path)
+    if not os.path.isfile(path):
+        raise FileNotFoundError(path)
+    with open(path, "r", encoding="utf-8") as f:
+        raw = f.read()
+    if path.endswith(".json"):
+        d = json.loads(raw)
+    elif path.endswith(".yaml") or path.endswith(".yml"):
+        try:
+            import yaml
+            d = yaml.safe_load(raw)
+        except ImportError:
+            raise ImportError("PyYAML required for YAML config. Install with: pip install pyyaml")
+    else:
+        raise ValueError("Config file must be .json or .yaml")
+    return TrainConfig.from_dict(d)
+
+
+def save_config(cfg: TrainConfig, dir_path: str, filename: str = "run_config.json") -> str:
+    """Save effective config to dir_path/filename. Returns path. No GPU disk."""
+    dir_path = resolve_output_dir(dir_path, allow_non_nas=True)
+    os.makedirs(dir_path, exist_ok=True)
+    out_path = os.path.join(dir_path, filename)
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(cfg.to_dict(), f, indent=2)
+    return out_path
+
+
+def _parse_contrast_percentiles(value: str | tuple[float, float]) -> tuple[float, float]:
+    """Parse contrast_percentiles from CLI string '2,98' or return tuple as-is."""
+    if isinstance(value, (list, tuple)) and len(value) >= 2:
+        return (float(value[0]), float(value[1]))
+    if isinstance(value, str):
+        a, b = value.split(",", 1)
+        return (float(a.strip()), float(b.strip()))
+    return (2.0, 98.0)
+
+
+def config_from_args(args) -> TrainConfig:
+    """Build TrainConfig from argparse namespace (e.g. from train.py)."""
+    defaults = TrainConfig()
+    image_size = getattr(args, "image_size", defaults.image_size)
+    if isinstance(image_size, list):
+        image_size = tuple(image_size)
+    return TrainConfig(
+        data_root=getattr(args, "data_root", defaults.data_root),
+        output_dir=getattr(args, "output_dir", defaults.output_dir),
+        batch_size=getattr(args, "batch_size", 8),
+        epochs=getattr(args, "epochs", 200),
+        lr=getattr(args, "lr", 1e-4),
+        k_folds=getattr(args, "k_folds", 2),
+        seed=getattr(args, "seed", 42),
+        num_workers=getattr(args, "num_workers", 2),
+        max_ram_gb=getattr(args, "max_ram_gb", 60.0),
+        image_size=image_size,
+        latent_dim=getattr(args, "latent_dim", 512),
+        beta=getattr(args, "beta", 0.001),
+        no_pretrained=getattr(args, "no_pretrained", False),
+        weight_target_loss=getattr(args, "weight_target_loss", 1.0),
+        weight_background_loss=getattr(args, "weight_background_loss", 0.5),
+        weight_kld=getattr(args, "weight_kld", 0.001),
+        apply_log=getattr(args, "log", False),
+        apply_robust_norm=getattr(args, "robust", False),
+        apply_tvg=getattr(args, "tvg", False),
+        contrast_enhance=getattr(args, "contrast_enhance", "none"),
+        contrast_percentiles=_parse_contrast_percentiles(getattr(args, "contrast_percentiles", "2,98")),
+        cosine_scheduler=getattr(args, "cosine_scheduler", False),
+        early_stop_patience=getattr(args, "early_stop_patience", 15),
+        save_every=getattr(args, "save_every", 1),
+        resume_save_every=getattr(args, "resume_save_every", 5),
+        resume=getattr(args, "resume", None),
+        pred_viz_every=getattr(args, "pred_viz_every", 20),
+        gpu=getattr(args, "gpu", None),
+        no_cuda=getattr(args, "no_cuda", False),
+        val_ratio=getattr(args, "val_ratio", 0.2),
+        val_folders=getattr(args, "val_folders", None),
+        folder_from=getattr(args, "folder_from", None),
+        folder_to=getattr(args, "folder_to", None),
+        quick_run=getattr(args, "quick_run", False),
+        max_train_samples=getattr(args, "max_train_samples", None),
+        max_val_samples=getattr(args, "max_val_samples", None),
+        preload_ram=getattr(args, "preload_ram", False),
+        allow_local_output=getattr(args, "allow_local_output", False),
+    )

@@ -1,0 +1,562 @@
+"""
+Training script for ResNet50 split-DL GPR target extraction.
+Split model (target + background branches), GPU selection, K-fold (default 2, optional 5),
+resume checkpoint, config, and visualization. All outputs to NAS (no GPU disk).
+RAM usage is limited via max_ram_gb; run stops gracefully if system RAM exceeds this.
+"""
+
+import argparse
+import os
+import sys
+from dataclasses import asdict
+from io import TextIOWrapper
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader
+from torch.utils.tensorboard import SummaryWriter
+
+from config import (
+    TrainConfig,
+    config_from_args,
+    ensure_experiment_dir,
+    get_device,
+    load_config,
+    resolve_output_dir,
+    save_config,
+    set_gpu_and_get_device,
+)
+from dataset import (
+    CLUTTER_DIRS,
+    GPRBscanDataset,
+    discover_pairs,
+    k_fold_splits_by_folder,
+    train_val_split_by_folder,
+    DATA_ROOT,
+    IMAGE_SIZE,
+)
+from engine import (
+    load_resume_checkpoint,
+    save_resume_checkpoint,
+    train_one_epoch,
+    validate,
+    RESUME_KEY,
+)
+from loss import GPRSplitLoss
+from model import GPRResNetSplit
+from viz import append_metrics_csv, plot_loss_curves, save_prediction_visualization
+
+
+def get_system_ram_used_gb() -> float | None:
+    """
+    Return current system RAM used in GB (Linux /proc/meminfo).
+    Returns None if unavailable (e.g. non-Linux).
+    """
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            data = f.read()
+        total_kb = None
+        avail_kb = None
+        for line in data.splitlines():
+            if line.startswith("MemTotal:"):
+                total_kb = int(line.split()[1])
+            elif line.startswith("MemAvailable:"):
+                avail_kb = int(line.split()[1])
+        if total_kb is not None and avail_kb is not None:
+            used_kb = total_kb - avail_kb
+            return used_kb / (1024 * 1024)
+    except Exception:
+        pass
+    return None
+
+
+def set_seed(seed: int) -> None:
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False  # reproducibility
+
+
+class TeeLog:
+    def __init__(self, log_path: str):
+        self.log_path = log_path
+        self._file: TextIOWrapper | None = None
+
+    def __enter__(self):
+        self._file = open(self.log_path, "a", encoding="utf-8")
+        return self
+
+    def __exit__(self, *args):
+        if self._file:
+            self._file.close()
+            self._file = None
+
+    def print(self, *a, **kw):
+        sep = kw.get("sep", " ")
+        end = kw.get("end", "\n")
+        s = sep.join(str(x) for x in a) + end
+        sys.stdout.write(s)
+        sys.stdout.flush()
+        if self._file:
+            self._file.write(s)
+            self._file.flush()
+
+
+class _StreamTee:
+    """
+    Simple stream tee: duplicates writes to primary (e.g. real stdout) and a log file.
+    Used to create resentlog.txt capturing everything printed during training.
+    """
+
+    def __init__(self, primary, secondary):
+        self._primary = primary
+        self._secondary = secondary
+
+    def write(self, s):
+        self._primary.write(s)
+        self._primary.flush()
+        try:
+            self._secondary.write(s)
+            self._secondary.flush()
+        except Exception:
+            # If logging fails, continue writing to primary only.
+            pass
+
+    def flush(self):
+        try:
+            self._primary.flush()
+        except Exception:
+            pass
+        try:
+            self._secondary.flush()
+        except Exception:
+            pass
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description="Train ResNet50 split-DL for GPR target/background extraction")
+    p.add_argument("--config", type=str, default=None, help="Config JSON/YAML (optional)")
+    p.add_argument("--data_root", type=str, default=os.environ.get("GPR_DATA_ROOT", DATA_ROOT))
+    p.add_argument("--output_dir", type=str, default=os.environ.get("GPR_OUTPUT_DIR", "/nas/mklgpr/target_extract/checkpoints"))
+    p.add_argument("--batch_size", type=int, default=8)
+    p.add_argument("--epochs", type=int, default=200)
+    p.add_argument("--lr", type=float, default=1e-4)
+    p.add_argument("--k_folds", type=int, default=2, choices=[1, 2, 5, 10], help="K-fold; default 2")
+    p.add_argument("--fold", type=int, default=-1, help="Run single fold (0..k_folds-1); -1 = all folds")
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--num_workers", type=int, default=2, help="DataLoader workers; lower = less RAM")
+    p.add_argument("--max_ram_gb", type=float, default=60.0, help="Stop run if system RAM used exceeds this (avoids freeze)")
+    p.add_argument("--image_size", type=int, nargs=2, default=list(IMAGE_SIZE), metavar=("H", "W"))
+    p.add_argument("--latent_dim", type=int, default=512)
+    p.add_argument("--beta", type=float, default=0.001)
+    p.add_argument("--weight_target_loss", type=float, default=1.0)
+    p.add_argument("--weight_background_loss", type=float, default=0.5)
+    p.add_argument("--weight_kld", type=float, default=0.001)
+    p.add_argument("--no_pretrained", action="store_true")
+    p.add_argument("--log", action="store_true", help="Log amplitude preprocessing")
+    p.add_argument("--robust", action="store_true")
+    p.add_argument("--tvg", action="store_true")
+    p.add_argument("--cosine_scheduler", action="store_true")
+    p.add_argument("--early_stop_patience", type=int, default=15)
+    p.add_argument("--save_every", type=int, default=1)
+    p.add_argument("--resume_save_every", type=int, default=5)
+    p.add_argument("--resume", type=str, default=None, help="Path to checkpoint_resume.pt to resume")
+    p.add_argument("--gpu", type=int, default=None, choices=[0, 1, 2, 3, 4], help="GPU id (0-4)")
+    p.add_argument("--no_cuda", action="store_true")
+    p.add_argument("--pred_viz_every", type=int, default=20, help="Save prediction viz every N epochs")
+    p.add_argument(
+        "--folder_from",
+        type=int,
+        default=None,
+        help="Optional start index for clutter folders (e.g. 1 for clutter_0001raw). Default: use all.",
+    )
+    p.add_argument(
+        "--folder_to",
+        type=int,
+        default=None,
+        help="Optional end index for clutter folders (inclusive, e.g. 50 for clutter_0050raw). Default: use all.",
+    )
+    return p.parse_args()
+
+
+def _discover_clutter_dirs(data_root: str, folder_from: int | None, folder_to: int | None) -> list[str]:
+    """
+    Discover clutter_*raw folders under data_root and optionally restrict to a numeric range.
+    Example folder names: clutter_0001raw .. clutter_0100raw.
+    """
+    if not os.path.isdir(data_root):
+        return []
+    all_dirs = []
+    for name in os.listdir(data_root):
+        full = os.path.join(data_root, name)
+        if not os.path.isdir(full):
+            continue
+        if not (name.startswith("clutter_") and name.endswith("raw")):
+            continue
+        all_dirs.append(name)
+    if not all_dirs:
+        return []
+    all_dirs.sort()
+    if folder_from is None and folder_to is None:
+        return all_dirs
+
+    def _extract_idx(folder_name: str) -> int | None:
+        core = folder_name[len("clutter_") : -len("raw")]
+        try:
+            return int(core)
+        except ValueError:
+            return None
+
+    start = folder_from if folder_from is not None else -10**9
+    end = folder_to if folder_to is not None else 10**9
+    filtered = []
+    for d in all_dirs:
+        idx = _extract_idx(d)
+        if idx is None:
+            continue
+        if start <= idx <= end:
+            filtered.append(d)
+    return filtered or all_dirs
+
+
+def run_one_fold(
+    cfg: TrainConfig,
+    train_pairs: list,
+    val_pairs: list,
+    fold_output_dir: str,
+    fold_idx: int,
+    tee: TeeLog | None,
+    start_epoch: int = 1,
+    initial_best_val_dice: float = -1.0,
+    initial_epochs_no_improve: int = 0,
+    metric_history: list | None = None,
+    resume_path: str | None = None,
+    resume_optimizer_state: dict | None = None,
+    resume_scheduler_state: dict | None = None,
+) -> list[dict]:
+    """Train one fold; optionally resume from start_epoch with given state or from resume_path."""
+    def log_print(*a, **kw):
+        if tee:
+            tee.print(*a, **kw)
+        else:
+            print(*a, **kw)
+
+    image_size = tuple(cfg.image_size)
+    train_ds = GPRBscanDataset(
+        train_pairs,
+        image_size=image_size,
+        apply_log=cfg.apply_log,
+        apply_tvg=cfg.apply_tvg,
+        apply_robust_norm=cfg.apply_robust_norm,
+        scale_labels_0_1=True,
+    )
+    val_ds = GPRBscanDataset(
+        val_pairs,
+        image_size=image_size,
+        apply_log=cfg.apply_log,
+        apply_tvg=cfg.apply_tvg,
+        apply_robust_norm=cfg.apply_robust_norm,
+        scale_labels_0_1=True,
+    )
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=cfg.batch_size,
+        shuffle=True,
+        num_workers=cfg.num_workers,
+        pin_memory=False,  # False to reduce RAM (slightly slower transfer to GPU)
+        drop_last=True,
+    )
+    val_loader = DataLoader(
+        val_ds,
+        batch_size=cfg.batch_size,
+        shuffle=False,
+        num_workers=cfg.num_workers,
+        pin_memory=False,
+    )
+
+    device = get_device(cfg)
+    try:
+        writer = SummaryWriter(log_dir=os.path.join(fold_output_dir, "logs"))
+    except Exception:
+        writer = None
+
+    model = GPRResNetSplit(
+        in_channels=1,
+        latent_dim=cfg.latent_dim,
+        encoder_pretrained=not cfg.no_pretrained,
+        image_size=image_size,
+    )
+    if torch.cuda.device_count() > 1 and not cfg.no_cuda:
+        model = torch.nn.DataParallel(model)
+    model = model.to(device)
+
+    criterion = GPRSplitLoss(
+        weight_target=cfg.weight_target_loss,
+        weight_background=cfg.weight_background_loss,
+        weight_kld=cfg.weight_kld,
+    )
+    optimizer = torch.optim.Adam(model.parameters(), lr=cfg.lr)
+    scheduler = None
+    if cfg.cosine_scheduler:
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=cfg.epochs)
+
+    if resume_path and os.path.isfile(resume_path) and start_epoch > 1:
+        state = torch.load(resume_path, map_location="cpu")
+        model.load_state_dict(state["model_state_dict"], strict=True)
+        if state.get("optimizer_state_dict"):
+            optimizer.load_state_dict(state["optimizer_state_dict"])
+        if scheduler is not None and state.get("scheduler_state_dict"):
+            scheduler.load_state_dict(state["scheduler_state_dict"])
+    elif resume_optimizer_state is not None:
+        optimizer.load_state_dict(resume_optimizer_state)
+    if resume_scheduler_state is not None and scheduler is not None and not (resume_path and start_epoch > 1):
+        scheduler.load_state_dict(resume_scheduler_state)
+
+    scaler = torch.amp.GradScaler("cuda") if device.type == "cuda" else None
+    best_val_dice = initial_best_val_dice
+    epochs_no_improve = initial_epochs_no_improve
+    history = list(metric_history) if metric_history else []
+
+    csv_path = os.path.join(fold_output_dir, "metrics_epoch.csv")
+
+    max_ram_gb = getattr(cfg, "max_ram_gb", 60.0)
+
+    for epoch in range(start_epoch, cfg.epochs + 1):
+        ram_gb = get_system_ram_used_gb()
+        if ram_gb is not None and ram_gb >= max_ram_gb:
+            log_print(f"System RAM used {ram_gb:.1f} GB >= {max_ram_gb} GB limit. Stopping to avoid server freeze.")
+            last_epoch = (epoch - 1) if epoch > start_epoch else max(0, start_epoch - 1)
+            save_resume_checkpoint(
+                os.path.join(fold_output_dir, RESUME_KEY),
+                model, optimizer, scheduler,
+                last_epoch, fold_idx, best_val_dice, epochs_no_improve, history, cfg,
+            )
+            break
+        log_print(f"Epoch {epoch}/{cfg.epochs}")
+        train_metrics = train_one_epoch(model, train_loader, criterion, optimizer, device, scaler, cfg)
+        val_metrics, raw_list, label_list, target_list, background_list = validate(
+            model, val_loader, criterion, device, scaler, max_viz_batches=1
+        )
+        if np.isnan(val_metrics["val_loss"]) or np.isnan(val_metrics["val_dice"]):
+            val_metrics["val_loss"] = train_metrics["train_loss"]
+            val_metrics["val_dice"] = train_metrics["train_dice"]
+        if scheduler is not None:
+            scheduler.step()
+        lr = optimizer.param_groups[0]["lr"]
+
+        merged = {**train_metrics, **val_metrics}
+        history.append(merged)
+
+        log_print(
+            f"Epoch {epoch}  train_loss={merged['train_loss']:.6f}  val_loss={merged['val_loss']:.6f}  "
+            f"train_dice={merged['train_dice']:.4f}  val_dice={merged['val_dice']:.4f}"
+        )
+        if writer is not None:
+            for k, v in merged.items():
+                writer.add_scalar(k, v, epoch)
+
+        append_metrics_csv(csv_path, epoch, fold_idx, merged, lr=lr)
+
+        plot_loss_curves(fold_output_dir, history, fold_idx)
+        if epoch % cfg.pred_viz_every == 0 or epoch == 1:
+            save_prediction_visualization(
+                fold_output_dir, epoch,
+                raw_list, target_list, background_list, label_list,
+                max_samples=3,
+            )
+
+        is_best = val_metrics["val_dice"] > best_val_dice
+        if is_best:
+            best_val_dice = val_metrics["val_dice"]
+            epochs_no_improve = 0
+        else:
+            epochs_no_improve += 1
+
+        args_dict = cfg.to_dict()
+        state = {
+            "epoch": epoch,
+            "fold_idx": fold_idx,
+            "model_state_dict": model.module.state_dict() if hasattr(model, "module") else model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "train_loss": merged["train_loss"],
+            "val_loss": merged["val_loss"],
+            "train_dice": merged["train_dice"],
+            "val_dice": merged["val_dice"],
+            "best_val_dice": best_val_dice,
+            "args": args_dict,
+        }
+        if (epoch % cfg.save_every == 0) or epoch == cfg.epochs:
+            torch.save(state, os.path.join(fold_output_dir, "checkpoint_last.pt"))
+        if is_best:
+            torch.save(state, os.path.join(fold_output_dir, "checkpoint_best.pt"))
+            log_print(f"  -> best model saved (val_dice={val_metrics['val_dice']:.4f})")
+
+        if (epoch % cfg.resume_save_every == 0) or epoch == cfg.epochs:
+            save_resume_checkpoint(
+                os.path.join(fold_output_dir, RESUME_KEY),
+                model, optimizer, scheduler,
+                epoch, fold_idx, best_val_dice, epochs_no_improve, history, cfg,
+            )
+
+        if cfg.early_stop_patience > 0 and epochs_no_improve >= cfg.early_stop_patience:
+            log_print(f"Early stopping after {epoch} epochs.")
+            break
+
+    if writer is not None:
+        writer.close()
+    return history
+
+
+def main():
+    # Create resentlog.txt in current working directory and tee stdout/stderr into it
+    log_path = os.path.join(os.getcwd(), "resentlog.txt")
+    original_stdout = sys.stdout
+    original_stderr = sys.stderr
+    log_file = None
+    try:
+        log_file = open(log_path, "a", encoding="utf-8")
+    except Exception:
+        log_file = None
+
+    if log_file is not None:
+        sys.stdout = _StreamTee(original_stdout, log_file)
+        sys.stderr = _StreamTee(original_stderr, log_file)
+
+    try:
+        args = parse_args()
+        if args.config and os.path.isfile(args.config):
+            cfg = load_config(args.config)
+            cli_cfg = config_from_args(args)
+            for k, v in asdict(cli_cfg).items():
+                setattr(cfg, k, v)
+        else:
+            cfg = config_from_args(args)
+
+        set_seed(cfg.seed)
+        set_gpu_and_get_device(cfg)
+
+        for _dir in ("TMPDIR", "TEMP", "TMP", "TORCH_HOME", "HF_HOME"):
+            os.environ[_dir] = os.path.join("/nas/mklgpr/target_extract", ".cache")
+
+        base_output = resolve_output_dir(cfg.output_dir)
+        os.makedirs(base_output, exist_ok=True)
+
+        clutter_dirs = _discover_clutter_dirs(cfg.data_root, cfg.folder_from, cfg.folder_to)
+        if not clutter_dirs:
+            print(f"No clutter_*raw folders found under {cfg.data_root}", file=sys.stderr)
+            sys.exit(1)
+        print(f"Using clutter folders: {', '.join(clutter_dirs)}")
+        pairs = discover_pairs(data_root=cfg.data_root, clutter_dirs=clutter_dirs)
+        if not pairs:
+            print("No (raw, label) pairs found.", file=sys.stderr)
+            sys.exit(1)
+
+        if cfg.k_folds < 1:
+            cfg.k_folds = 1
+        if cfg.k_folds == 1:
+            train_pairs, val_pairs = train_val_split_by_folder(
+                pairs, data_root=cfg.data_root, val_ratio=cfg.val_ratio, val_folders=cfg.val_folders, seed=cfg.seed
+            )
+            splits = [(train_pairs, val_pairs)]
+        else:
+            try:
+                splits = k_fold_splits_by_folder(pairs, data_root=cfg.data_root, k=cfg.k_folds, seed=cfg.seed)
+            except ValueError as e:
+                print(e, file=sys.stderr)
+                sys.exit(1)
+
+        start_fold = 0
+        start_epoch = 1
+        resume_optimizer = None
+        resume_scheduler = None
+        initial_best = -1.0
+        initial_no_improve = 0
+        resume_history = None
+        exp_dir = base_output
+        exp_id = None
+
+        if cfg.resume and os.path.isfile(cfg.resume):
+            import torch
+
+            state = torch.load(cfg.resume, map_location="cpu")
+            start_fold = state.get("fold_idx", 0)
+            start_epoch = state.get("epoch", 0) + 1  # next epoch to run
+            initial_best = state.get("best_val_dice", -1.0)
+            initial_no_improve = state.get("epochs_no_improve", 0)
+            resume_history = state.get("metric_history", [])
+            resume_optimizer = state.get("optimizer_state_dict")
+            resume_scheduler = state.get("scheduler_state_dict")
+            exp_dir = os.path.dirname(os.path.abspath(cfg.resume))
+            while "fold" in exp_dir and os.path.basename(exp_dir).startswith("fold_"):
+                exp_dir = os.path.dirname(exp_dir)
+            if start_epoch > cfg.epochs:
+                start_fold += 1
+                start_epoch = 1
+                initial_best = -1.0
+                initial_no_improve = 0
+                resume_history = None
+                resume_optimizer = None
+                resume_scheduler = None
+        else:
+            exp_dir, exp_id = ensure_experiment_dir(base_output)
+            save_config(cfg, exp_dir)
+
+        fold_indices = [args.fold] if 0 <= args.fold < cfg.k_folds else list(range(cfg.k_folds))
+        all_fold_histories = []
+
+        for fi in fold_indices:
+            if fi < start_fold:
+                continue
+            train_pairs, val_pairs = splits[fi]
+            if not train_pairs or not val_pairs:
+                print(f"Fold {fi}: empty train or val. Skipping.", file=sys.stderr)
+                continue
+            fold_output_dir = os.path.join(exp_dir, f"fold_{fi}")
+            os.makedirs(fold_output_dir, exist_ok=True)
+            log_path = os.path.join(fold_output_dir, "training_log.txt")
+            with TeeLog(log_path) as tee:
+                tee.print(f"K-fold fold {fi}/{cfg.k_folds}  Train: {len(train_pairs)}  Val: {len(val_pairs)}")
+                history = run_one_fold(
+                    cfg,
+                    train_pairs,
+                    val_pairs,
+                    fold_output_dir,
+                    fi,
+                    tee,
+                    start_epoch=start_epoch if fi == start_fold else 1,
+                    initial_best_val_dice=initial_best if fi == start_fold else -1.0,
+                    initial_epochs_no_improve=initial_no_improve if fi == start_fold else 0,
+                    metric_history=resume_history if fi == start_fold else None,
+                    resume_path=cfg.resume if (fi == start_fold and start_epoch > 1) else None,
+                    resume_optimizer_state=resume_optimizer if fi == start_fold else None,
+                    resume_scheduler_state=resume_scheduler if fi == start_fold else None,
+                )
+                all_fold_histories.append((fi, history))
+                start_epoch = 1
+                initial_best = -1.0
+                initial_no_improve = 0
+                resume_history = None
+                resume_optimizer = None
+                resume_scheduler = None
+            # End-of-fold resume save
+            model = None
+            optimizer = None
+            scheduler = None
+            # We don't have model/optimizer here; run_one_fold already saves resume at last epoch. Optionally save once more at end of fold.
+            tee.print("Fold done.")
+
+        print("Training done.")
+    finally:
+        if log_file is not None:
+            try:
+                log_file.close()
+            except Exception:
+                pass
+        sys.stdout = original_stdout
+        sys.stderr = original_stderr
+
+
+if __name__ == "__main__":
+    main()

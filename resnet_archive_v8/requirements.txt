@@ -1,0 +1,11 @@
+# ResNet50-VAE GPR target extraction (GPU, mixed precision)
+# Install PyTorch with CUDA from https://pytorch.org for your CUDA version
+torch>=2.0.0
+torchvision>=0.15.0
+h5py>=3.8.0
+numpy>=1.22.0
+tqdm>=4.64.0
+tensorboard>=2.11.0
+scikit-image>=0.19.0
+matplotlib>=3.5.0
+fpdf2>=2.7.0

@@ -1,0 +1,11 @@
+# Common commands for this deep learning project
+
+# Activate environment
+source .venv/bin/activate
+
+# Example: train a classifier (replace with actual script/args)
+# python scripts/train_classifier.py --data ./data --epochs 50 --batch-size 128
+
+# Example: evaluate a trained model
+# python scripts/eval_classifier.py --data ./data --checkpoint ./checkpoints/latest.pt
+
